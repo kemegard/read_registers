@@ -5,6 +5,9 @@ Parses the SVD file to extract register addresses and reads them via nrfutil dev
  
 Supports both legacy Nordic SVDs (nRF52/nRF53 with plain peripheral names)
 and newer SVDs (nRF54 with GLOBAL_*_S naming convention).
+
+NOTE: By default, registers with all 0x00 or 0xFF values are hidden.
+      Use --show_00 or --show_ff flags to display them.
 """
  
 import argparse
@@ -13,8 +16,88 @@ import xml.etree.ElementTree as ET
 import subprocess
 import sys
 from pathlib import Path
- 
- 
+
+
+def filter_ns_peripherals(peripherals):
+    """
+    Filter out _NS peripherals if a corresponding _S version exists.
+    
+    Args:
+        peripherals: List of peripheral names
+    
+    Returns:
+        Filtered list with _NS peripherals removed if _S exists
+    """
+    # Create a set for fast lookup
+    peripheral_set = set(peripherals)
+    filtered = []
+    
+    for periph in peripherals:
+        # Check if this is a _NS peripheral
+        if periph.endswith('_NS'):
+            # Get the base name and check if _S version exists
+            base_name = periph[:-3]  # Remove _NS
+            s_version = base_name + '_S'
+            if s_version in peripheral_set:
+                # Skip this _NS peripheral because _S exists
+                continue
+        filtered.append(periph)
+    
+    return filtered
+
+
+def check_connected_devices():
+    """
+    Check how many devices are connected via nrfutil.
+    
+    Returns:
+        Tuple of (device_count, devices_list)
+        devices_list is a list of dictionaries with 'serial_number' and 'product' keys
+    """
+    cmd = ["nrfutil", "device", "list"]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        if result.returncode != 0:
+            return 0, []
+        
+        # Parse the output to find devices
+        # Expected format:
+        # 1057787236
+        # Product         J-Link
+        # ...
+        # (blank line between devices)
+        devices = []
+        lines = result.stdout.strip().splitlines()
+        current_serial = None
+        current_product = None
+        
+        for line in lines:
+            line = line.strip()
+            if not line:
+                # Blank line - save current device if we have one
+                if current_serial:
+                    devices.append({'serial_number': current_serial, 'product': current_product or 'Unknown'})
+                    current_serial = None
+                    current_product = None
+                continue
+            
+            # Check if line is just a serial number (all digits)
+            if line.isdigit() and len(line) >= 8:
+                current_serial = line
+            elif line.startswith('Product'):
+                parts = line.split(None, 1)
+                if len(parts) >= 2:
+                    current_product = parts[1].strip()
+        
+        # Don't forget the last device if file doesn't end with blank line
+        if current_serial:
+            devices.append({'serial_number': current_serial, 'product': current_product or 'Unknown'})
+        
+        return len(devices), devices
+    except Exception:
+        return 0, []
+
+
 def discover_peripherals(svd_file, prefix_filter=None):
     """
     Scan SVD file and discover peripherals that have registers.
@@ -257,14 +340,15 @@ def process_register(reg_elem, prefix="", cluster_offset=0):
     return registers
  
  
-def read_memory_block(address, num_bytes):
+def read_memory_block(address, num_bytes, serial_number=None):
     """
     Read a contiguous block of memory using a single nrfutil device read call.
- 
+
     Args:
         address: Start address (int)
         num_bytes: Number of bytes to read
- 
+        serial_number: Optional serial number for target device
+
     Returns:
         Tuple of (success, dict_or_error)
         On success, dict maps absolute addresses (int) to 32-bit values (int).
@@ -272,6 +356,9 @@ def read_memory_block(address, num_bytes):
     addr_str = f"0x{address:08X}"
     cmd = ["nrfutil", "device", "read", "--direct",
            "--address", addr_str, "--bytes", str(num_bytes)]
+    
+    if serial_number:
+        cmd.extend(["--serial-number", serial_number])
  
     try:
         result = subprocess.run(cmd, capture_output=True, text=True,
@@ -336,6 +423,16 @@ Examples:
         """
     )
     parser.add_argument(
+        '--show_00',
+        action='store_true',
+        help='Show registers with all 0x00 values (by default, 0x00000000 registers are hidden)'
+    )
+    parser.add_argument(
+        '--show_ff',
+        action='store_true',
+        help='Show registers with all 0xFF values (by default, 0xFFFFFFFF registers are hidden)'
+    )
+    parser.add_argument(
         '--only_enable',
         action='store_true',
         help='Read only registers named ENABLE (can be combined with peripheral filters)'
@@ -366,6 +463,11 @@ Examples:
         required=True,
         help='Path to SVD file (e.g., path/to/nrf52832.svd)'
     )
+    parser.add_argument(
+        '--serial-number',
+        type=str,
+        help='Serial number of target device (required when multiple devices are connected)'
+    )
     args = parser.parse_args()
  
     # Convert SVD file path to Path object
@@ -375,6 +477,29 @@ Examples:
     if not svd_file.exists():
         print(f"ERROR: SVD file not found: {svd_file}")
         return 1
+    
+    # Check for connected devices (unless just listing peripherals)
+    if not args.list:
+        device_count, devices = check_connected_devices()
+        if device_count == 0:
+            print("WARNING: No devices detected via 'nrfutil device list'")
+            print("         Make sure a device is connected and nrfutil is configured.")
+            print()
+        elif device_count > 1:
+            if not args.serial_number:
+                print("="*80)
+                print(f"ERROR: Multiple devices detected ({device_count} devices found)")
+                print("       You must specify --serial-number when multiple devices are connected.")
+                print("\nConnected devices:")
+                for dev in devices:
+                    print(f"  Serial: {dev['serial_number']}  |  Product: {dev['product']}")
+                print("\nExample:")
+                print(f"  python {sys.argv[0]} --svd-file {args.svd_file} --serial-number {devices[0]['serial_number']} --filter CLOCK")
+                print("="*80)
+                return 1
+            else:
+                print(f"Using device with serial number: {args.serial_number}")
+                print()
  
     # Handle list command
     if args.list:
@@ -430,7 +555,29 @@ Examples:
         print(f"\nHint: Use --list to see all available peripherals")
         print(f"      Use --filter TIMER to read all TIMER peripherals")
         return 0
+    
+    # Filter out _NS peripherals if corresponding _S version exists
+    original_count = len(peripherals_to_read)
+    peripherals_to_read = filter_ns_peripherals(peripherals_to_read)
+    filtered_count = original_count - len(peripherals_to_read)
+    if filtered_count > 0:
+        print(f"Filtered out {filtered_count} _NS peripheral(s) (corresponding _S version exists)\n")
  
+    # Display filtering info
+    if not args.show_00 or not args.show_ff:
+        print("=" * 80)
+        if not args.show_00 and not args.show_ff:
+            print("NOTE: Registers with 0x00000000 or 0xFFFFFFFF are hidden by default.")
+            print("      Use --show_00 or --show_ff to display them.")
+        elif not args.show_00:
+            print("NOTE: Registers with 0x00000000 are hidden by default.")
+            print("      Use --show_00 to display them.")
+        else:
+            print("NOTE: Registers with 0xFFFFFFFF are hidden by default.")
+            print("      Use --show_ff to display them.")
+        print("=" * 80)
+        print()
+
     # Process each peripheral
     total_peripherals_processed = 0
     total_success = 0
@@ -465,13 +612,22 @@ Examples:
             registers_to_read = [reg for reg in registers_to_read if reg['name'] == 'ENABLE']
             print(f"Total ENABLE registers: {len(registers_to_read)}")
         else:
-            print(f"Total registers: {len(registers_to_read)}")
+            if not args.show_00 and not args.show_ff:
+                print(f"Total registers: {len(registers_to_read)} (hiding 0x00 and 0xFF values)")
+            elif not args.show_00:
+                print(f"Total registers: {len(registers_to_read)} (hiding 0x00 values)")
+            elif not args.show_ff:
+                print(f"Total registers: {len(registers_to_read)} (hiding 0xFF values)")
+            else:
+                print(f"Total registers: {len(registers_to_read)}")
         print("-" * 80)
  
         # Categorise registers before reading
         readable_regs = []
         skipped_count = 0
- 
+        zero_skipped = 0
+        ff_skipped = 0
+
         for reg in registers_to_read:
             if 'TASKS_CHG' in reg['name']:
                 skipped_count += 1
@@ -484,6 +640,8 @@ Examples:
             print("No readable registers.")
             success_count = 0
             fail_count = 0
+            zero_skipped = 0
+            ff_skipped = 0
         else:
             # Compute the memory span we need
             base = peripheral_info['base_address']
@@ -494,27 +652,53 @@ Examples:
  
             print(f"Bulk read: 0x{block_start:08X} – 0x{block_start + block_bytes - 1:08X} ({block_bytes} bytes)")
  
-            success, block_data = read_memory_block(block_start, block_bytes)
- 
+            success, block_data = read_memory_block(block_start, block_bytes, args.serial_number)
+
             success_count = 0
             fail_count = 0
- 
+            error_tracker = {}  # Track errors: error_message -> count
+
             if success:
                 for reg in readable_regs:
                     full_address = base + reg['offset']
                     if full_address in block_data:
                         value_int = block_data[full_address]
-                        print(f"{reg['name']} (0x{full_address:08X}) Value: {value_int:08X}")
+                        # Skip registers with all zeros unless --show_00 is set
+                        # Skip registers with all FFs unless --show_ff is set
+                        if value_int == 0 and not args.show_00:
+                            zero_skipped += 1
+                        elif value_int == 0xFFFFFFFF and not args.show_ff:
+                            ff_skipped += 1
+                        else:
+                            print(f"{reg['name']} (0x{full_address:08X}) Value: {value_int:08X}")
                         success_count += 1
                     else:
-                        print(f"{reg['name']} (0x{full_address:08X}) ERROR: address not in bulk read")
+                        error_msg = "address not in bulk read"
+                        if error_msg not in error_tracker:
+                            # First occurrence - print the full error
+                            print(f"{reg['name']} (0x{full_address:08X}) ERROR: {error_msg}")
+                            error_tracker[error_msg] = 1
+                        else:
+                            # Subsequent occurrence - just count it
+                            error_tracker[error_msg] += 1
                         fail_count += 1
+                
+                # Print summary of repeated errors
+                for error_msg, count in error_tracker.items():
+                    if count > 1:
+                        print(f"  ... {count - 1} additional register(s) with same error: {error_msg}")
             else:
-                print(f"ERROR: Bulk read failed: {block_data}")
+                error_msg = f"Bulk read failed: {block_data}"
+                print(f"ERROR: {error_msg}")
                 fail_count = len(readable_regs)
- 
+
         print("\n" + "=" * 80)
-        print(f"Summary: {success_count} registers read successfully, {fail_count} failed, {skipped_count} skipped")
+        summary_parts = [f"{success_count} registers read successfully", f"{fail_count} failed", f"{skipped_count} skipped"]
+        if zero_skipped > 0:
+            summary_parts.append(f"{zero_skipped} zero-value registers hidden")
+        if ff_skipped > 0:
+            summary_parts.append(f"{ff_skipped} 0xFF registers hidden")
+        print(f"Summary: {', '.join(summary_parts)}")
         print("=" * 80)
  
         total_success += success_count
