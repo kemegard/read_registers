@@ -18,6 +18,68 @@ import sys
 from pathlib import Path
 from datetime import datetime
 
+# Some SVDs describe byte-addressable memory buffers (e.g. trace stimulus
+# ports) as dimensioned register/cluster arrays with millions of elements.
+# Expanding those one-by-one is never useful for this script and causes it
+# to hang and eventually exhaust memory, so arrays larger than this are
+# skipped instead of expanded.
+MAX_DIM_ELEMENTS = 4096
+
+# nRF54 (and legacy nRF52/53) TWI/SPI/UART hardware is physically shared:
+# TWIM/TWIS/SPIM/SPIS/UARTE (and legacy TWI/SPI/UART) peripheral instances at
+# the same base address are really the same box, and the ENABLE register's
+# value says which personality is actually active.
+SHARED_SERIAL_ENABLE_VALUES = {
+    0x1: 'SPI (legacy)',
+    0x2: 'SPIS',
+    0x4: 'UART (legacy)',
+    0x5: 'TWI (legacy)',
+    0x6: 'TWIM',
+    0x7: 'SPIM',
+    0x8: 'UARTE',
+    0x9: 'TWIS',
+}
+SHARED_SERIAL_PERIPHERAL_RE = re.compile(r'(SPIM|SPIS|TWIM|TWIS|UARTE|SPI|TWI|UART)\d+')
+
+# Maps a peripheral-name type (as captured by SHARED_SERIAL_PERIPHERAL_RE)
+# to its own ENABLE code, so a reading can be compared against what this
+# particular alias would need to see to actually be the active personality.
+TYPE_ENABLE_CODE = {
+    'SPI': 0x1,
+    'SPIS': 0x2,
+    'UART': 0x4,
+    'TWI': 0x5,
+    'TWIM': 0x6,
+    'SPIM': 0x7,
+    'UARTE': 0x8,
+    'TWIS': 0x9,
+}
+
+# Silenced unless --show_more is passed (set from main()).
+VERBOSE_WARNINGS = False
+
+
+def describe_enable_value(value, own_type=None):
+    """
+    Return a short hint naming which shared TWI/SPI/UART peripheral an
+    ENABLE register value corresponds to, or None if it isn't one of the
+    known shared-hardware enable codes.
+
+    If own_type is given (the peripheral type currently being read), the
+    hint also calls out whether that specific peripheral is the one
+    actually active, since ENABLE is the same physical register for every
+    alias sharing the base address.
+    """
+    peripheral = SHARED_SERIAL_ENABLE_VALUES.get(value)
+    if peripheral is None:
+        return None
+    own_code = TYPE_ENABLE_CODE.get(own_type) if own_type else None
+    if own_code is not None and value == own_code:
+        return f"<-- ENABLE correctly set for this peripheral ({peripheral})"
+    if own_code is not None:
+        return "<-- ENABLE is for a different peripheral instance"
+    return f"<-- looks like {peripheral} is the enabled peripheral (shared SPI/TWI/UART hardware)"
+
 
 def filter_ns_peripherals(peripherals, show_ns=False):
     """
@@ -306,7 +368,14 @@ def extract_registers(peripheral_elem):
             if cluster_dim is not None and cluster_dim_inc is not None:
                 dim = int(cluster_dim.text, 16)
                 dim_inc = int(cluster_dim_inc.text, 16)
- 
+
+                if dim > MAX_DIM_ELEMENTS:
+                    if VERBOSE_WARNINGS:
+                        print(f"WARNING: Skipping oversized cluster array '{base_name}' "
+                              f"(dim={dim}, exceeds limit of {MAX_DIM_ELEMENTS}); "
+                              f"likely a memory buffer, not discrete registers")
+                    continue
+
                 for i in range(dim):
                     cluster_prefix = base_name.replace('[%s]', f'[{i}]')
                     cluster_base_offset = base_offset + (i * dim_inc)
@@ -360,7 +429,14 @@ def process_register(reg_elem, prefix="", cluster_offset=0):
     if reg_dim is not None and reg_dim_inc is not None:
         dim = int(reg_dim.text, 16)
         dim_inc = int(reg_dim_inc.text, 16)
- 
+
+        if dim > MAX_DIM_ELEMENTS:
+            if VERBOSE_WARNINGS:
+                print(f"WARNING: Skipping oversized register array '{name}' "
+                      f"(dim={dim}, exceeds limit of {MAX_DIM_ELEMENTS}); "
+                      f"likely a memory buffer, not discrete registers")
+            return None
+
         for i in range(dim):
             reg_name_expanded = name.replace('[%s]', f'[{i}]')
             full_name = f"{prefix}{reg_name_expanded}" if prefix else reg_name_expanded
@@ -443,6 +519,49 @@ def read_memory_block(address, num_bytes, serial_number=None):
         return False, str(e)
  
  
+# Registers within a peripheral can be separated by large unused gaps (e.g.
+# TASKS/EVENTS near offset 0 and CONFIG/ENABLE near 0x500+). Reading the
+# whole span as one block wastes time on padding and makes the read more
+# likely to fail, so registers are grouped into separate contiguous chunks
+# instead of one block covering min-to-max offset.
+MAX_CHUNK_GAP = 512
+MAX_CHUNK_BYTES = 8192
+
+
+def group_into_chunks(readable_regs, max_gap=MAX_CHUNK_GAP, max_chunk_bytes=MAX_CHUNK_BYTES):
+    """
+    Group registers into contiguous read chunks so that widely separated
+    registers get their own smaller reads instead of one read spanning the
+    unused space between them.
+
+    Returns a list of {'offset': int, 'bytes': int} chunks, sorted by offset.
+    """
+    regs_sorted = sorted(readable_regs, key=lambda r: r['offset'])
+    chunks = []
+    chunk_start = None
+    chunk_end = None
+
+    for reg in regs_sorted:
+        reg_end = reg['offset'] + 4
+        if chunk_start is None:
+            chunk_start = reg['offset']
+            chunk_end = reg_end
+            continue
+
+        gap = reg['offset'] - chunk_end
+        if gap > max_gap or (reg_end - chunk_start) > max_chunk_bytes:
+            chunks.append({'offset': chunk_start, 'bytes': chunk_end - chunk_start})
+            chunk_start = reg['offset']
+            chunk_end = reg_end
+        else:
+            chunk_end = reg_end
+
+    if chunk_start is not None:
+        chunks.append({'offset': chunk_start, 'bytes': chunk_end - chunk_start})
+
+    return chunks
+
+
 def main():
     """Main function to read peripheral registers."""
  
@@ -533,7 +652,10 @@ Examples:
         help='Serial number of target device (required when multiple devices are connected)'
     )
     args = parser.parse_args()
- 
+
+    global VERBOSE_WARNINGS
+    VERBOSE_WARNINGS = args.show_more
+
     # Handle file output redirection if requested
     original_stdout = None
     output_file = None
@@ -805,61 +927,72 @@ Examples:
             zero_skipped = 0
             ff_skipped = 0
         else:
-            # Compute the memory span we need
             base = peripheral_info['base_address']
-            min_offset = min(r['offset'] for r in readable_regs)
-            max_offset = max(r['offset'] for r in readable_regs)
-            block_start = base + min_offset
-            block_bytes = (max_offset - min_offset) + 4  # +4 for the last 32-bit register
+            chunks = group_into_chunks(readable_regs)
 
-            if args.show_more:
-                print(f"Bulk read: 0x{block_start:08X} – 0x{block_start + block_bytes - 1:08X} ({block_bytes} bytes)")
-            success, block_data = read_memory_block(block_start, block_bytes, args.serial_number)
+            if args.show_more and len(chunks) > 1:
+                total_bytes = sum(c['bytes'] for c in chunks)
+                print(f"Registers are spread out; reading as {len(chunks)} separate blocks "
+                      f"({total_bytes} bytes total) instead of one large span")
+
+            block_data = {}
+            chunk_failures = []  # (chunk, error) for chunks whose read failed outright
+            for chunk in chunks:
+                chunk_start = base + chunk['offset']
+                if args.show_more:
+                    print(f"Bulk read: 0x{chunk_start:08X} – 0x{chunk_start + chunk['bytes'] - 1:08X} ({chunk['bytes']} bytes)")
+                success, data = read_memory_block(chunk_start, chunk['bytes'], args.serial_number)
+                if success:
+                    block_data.update(data)
+                else:
+                    chunk_failures.append((chunk, data))
+                    if args.show_more:
+                        print(f"ERROR: Bulk read failed: {data}")
 
             success_count = 0
             fail_count = 0
             error_tracker = {}  # Track errors: error_message -> count
 
-            if success:
-                for reg in readable_regs:
-                    full_address = base + reg['offset']
-                    if full_address in block_data:
-                        value_int = block_data[full_address]
-                        # Skip registers with all zeros unless --show_00 is set
-                        # Skip registers with all FFs unless --show_ff is set
-                        if value_int == 0 and not args.show_00:
-                            zero_skipped += 1
-                        elif value_int == 0xFFFFFFFF and not args.show_ff:
-                            ff_skipped += 1
-                        else:
-                            register_line = f"{reg['name']} (0x{full_address:08X}) Value: {value_int:08X}"
-                            if not args.show_more:
-                                register_output_buffer.append(register_line)
-                            else:
-                                print(register_line)
-                        success_count += 1
+            for reg in readable_regs:
+                full_address = base + reg['offset']
+                if full_address in block_data:
+                    value_int = block_data[full_address]
+                    # Skip registers with all zeros unless --show_00 is set
+                    # Skip registers with all FFs unless --show_ff is set
+                    if value_int == 0 and not args.show_00:
+                        zero_skipped += 1
+                    elif value_int == 0xFFFFFFFF and not args.show_ff:
+                        ff_skipped += 1
                     else:
-                        error_msg = "address not in bulk read"
-                        if error_msg not in error_tracker:
-                            # First occurrence - print the full error
-                            if args.show_more:
-                                print(f"{reg['name']} (0x{full_address:08X}) ERROR: {error_msg}")
-                            error_tracker[error_msg] = 1
+                        register_line = f"{reg['name']} (0x{full_address:08X}) Value: {value_int:08X}"
+                        if reg['name'] == 'ENABLE':
+                            periph_match = SHARED_SERIAL_PERIPHERAL_RE.search(peripheral_name)
+                            if periph_match:
+                                hint = describe_enable_value(value_int, periph_match.group(1))
+                                if hint:
+                                    register_line += f"  {hint}"
+                        if not args.show_more:
+                            register_output_buffer.append(register_line)
                         else:
-                            # Subsequent occurrence - just count it
-                            error_tracker[error_msg] += 1
-                        fail_count += 1
-                
-                # Print summary of repeated errors
-                if args.show_more:
-                    for error_msg, count in error_tracker.items():
-                        if count > 1:
-                            print(f"  ... {count - 1} additional register(s) with same error: {error_msg}")
-            else:
-                error_msg = f"Bulk read failed: {block_data}"
-                if args.show_more:
-                    print(f"ERROR: {error_msg}")
-                fail_count = len(readable_regs)
+                            print(register_line)
+                    success_count += 1
+                else:
+                    error_msg = "address not in bulk read"
+                    if error_msg not in error_tracker:
+                        # First occurrence - print the full error
+                        if args.show_more:
+                            print(f"{reg['name']} (0x{full_address:08X}) ERROR: {error_msg}")
+                        error_tracker[error_msg] = 1
+                    else:
+                        # Subsequent occurrence - just count it
+                        error_tracker[error_msg] += 1
+                    fail_count += 1
+
+            # Print summary of repeated errors
+            if args.show_more:
+                for error_msg, count in error_tracker.items():
+                    if count > 1:
+                        print(f"  ... {count - 1} additional register(s) with same error: {error_msg}")
         
         # In default mode, print peripheral name and registers only if we have output
         if not args.show_more and register_output_buffer:
